@@ -1,5 +1,3 @@
-
-
 # FEB Autonomous Recruitment Project
 
 The goal of this project is to design and implement something to drive a car around a track while avoiding cones.
@@ -26,6 +24,128 @@ The only other important numbers that you do not get to choose are:
 - the wheelbase (distance between front and rear wheels) is 1.58 meters.
 - the maximum acceleration the car can handle (in $x$ and $y$ combined) is 12 meters per second per second.
 - the outer geometry of the car is a convex polygon with vertices accesible through the `Simulator.car_vertices` property.
+
+---
+
+# My Solution: PID + Stanley vs. MPC
+
+I implemented two controllers and compared them on lap time and path-following accuracy.
+
+| Controller | Branch | Approach |
+| ---------- | ------ | -------- |
+| **MPC** | `main` | Kinematic bicycle model, cost-function-based optimization over a short horizon |
+| **PID + Stanley** | `basic-car-visualization` | PID on velocity, Stanley controller on steering, with curve look-ahead |
+
+To run either one, check out the corresponding branch and run `main.py`:
+
+```
+git checkout main                       # MPC
+git checkout basic-car-visualization    # PID + Stanley
+python main.py
+```
+
+## Results at a Glance
+
+| Controller | RMSD from centerline (lower is better) | Lap time (lower is better) |
+| ---------- | -------------------------------------- | -------------------------- |
+| PID + Stanley | 0.6792 | **15.34 s** |
+| MPC | **0.2763** | 22.8 s |
+
+- **PID + Stanley is faster**: about 7.5 s (~33%) quicker per lap.
+- **MPC tracks the centerline better**: its RMSD is about 2.5x lower.
+- Both controllers completed the lap without hitting cones or visibly slipping (see [Safety](#safety)).
+
+### How the metrics are defined
+
+- **RMSD** is the root-mean-square distance between the car's position and the centerline, sampled at every simulation tick:
+
+  $$\text{RMSD} = \sqrt{\frac{1}{N}\sum_{i=1}^{N} \delta_i^2}$$
+
+  where $\delta_i$ is the distance from the car to the centerline at tick $i$. It measures how far the car strays from the desired path.
+- **Lap time** is the time for the car to complete one lap, measured as the moment the distance travelled along the centerline resets to 0.
+
+Because the project objective is lap time, RMSD is a secondary metric: staying close to the centerline is not itself the goal, and a faster controller that cuts corners within the cones could be better overall. It is reported here as a measure of path-following quality and of how much margin from the cones each controller keeps.
+
+## Controller 1: PID + Stanley (`basic-car-visualization` branch)
+
+**Idea:** Split the problem in two. A PID controller regulates speed toward a target velocity, and a Stanley controller computes the steering angle from the car's error relative to the centerline.
+
+- **Longitudinal (PID):** compares the current velocity to a target velocity and outputs an acceleration. The three terms handle present error ($K_p$), accumulated past error ($K_i$), and anticipated error ($K_d$).
+- **Lateral (Stanley):** combines two errors into a steering angle:
+
+  $$\theta = \text{heading error} + \arctan\left(\frac{k \cdot \text{cross-track error}}{v}\right)$$
+
+- **Look-ahead:** detects upcoming curves and lowers the target velocity before them, so the car is already slow when it reaches the turn.
+- **Acceleration safeties:** the forward acceleration is capped, and the target velocity is lowered while turning, to keep net acceleration under the 12 m/s² limit.
+- **Track wrap-around:** the centerline distance is taken modulo the track length so the controller keeps working when the lap loops back to the start.
+
+### Design iterations
+
+| Run | Observation | Change made |
+| --- | ----------- | ----------- |
+| 1 | Turns too slowly, doesn't account for the track looping around | Adjusted Stanley steering parameters |
+| 2 | Lateral error correction not working properly | Added modulo for the track loop and fixed equation signs |
+| 4 | Limited acceleration + slipping | Lowered target velocity, capped linear acceleration, shortened sim time for faster iteration |
+| 5 | Limited acceleration | Implemented look-ahead to detect turns and raised the max speed |
+| 7 | Slipping at the higher max speed | Slowed the target speed while turning |
+| 8 | No longer slips | Final version |
+
+## Controller 2: MPC (`main` branch)
+
+**Idea:** At each step, predict the car's future with a model, then pick the control sequence that minimizes a cost over a short horizon. Because it looks ahead, it can detect corners and slow down early.
+
+- **Model:** kinematic bicycle model (wheelbase 1.58 m) used to roll the car state forward over the horizon given a sequence of $[a, \dot\theta]$.
+- **Cost function:** penalizes deviation of the predicted $x$ and $y$ position from the centerline, and penalizes net acceleration approaching the limit.
+- **Optimizer:** `scipy.optimize.minimize` finds the control sequence with the lowest cost.
+- **Target velocity:** constant 6.0 m/s.
+- **Runtime optimizations:**
+  - The optimizer is re-run every 0.1 s (every 10 simulator ticks) instead of every tick, and the latest control is held in between.
+  - The previous solution is saved and used to warm-start the next optimization.
+  - Short horizon, so each prediction stays accurate and cheap.
+
+### Design iterations
+
+| Run | Observation | Change made |
+| --- | ----------- | ----------- |
+| 1 | Car gets stuck at large turns; optimizer ran every 0.01 s with dt = 0.1 s | Fixed an `np.array` syntax issue, re-ran the optimizer every 10 ticks |
+| 4 | Car slips on turns | Added the net-acceleration condition to the cost function |
+| 6 | Car no longer slips | Final version |
+
+## Comparison and Discussion
+
+- **Speed:** PID + Stanley is faster mainly because its target speed adapts to the track (fast on straights, slower in turns), while the MPC currently uses a fixed 6.0 m/s everywhere. The comparison is therefore partly between a variable-speed and a constant-speed strategy, not purely between the two control methods.
+- **Path following:** MPC stays much closer to the centerline because it plans over a horizon with an explicit model, whereas Stanley reacts to the current error only.
+- **Runtime:** MPC is considerably more expensive to run (it solves an optimization problem each update), which is why the optimizer is only called every 0.1 s and warm-started. PID + Stanley is essentially free to evaluate.
+- **Tuning:** PID + Stanley required careful tuning of its parameters to avoid slipping; the MPC's tuning mostly lives in the cost function weights.
+
+## Safety
+
+The two constraints are cone collisions and the 12 m/s² net acceleration limit. Neither controller provides a formal guarantee; the justification is as follows.
+
+- **Acceleration limit:**
+  - *PID + Stanley:* forward acceleration is capped, and the target speed is reduced before and during turns (via look-ahead), which bounds the lateral acceleration $v^2 \kappa$ in curves.
+  - *MPC:* net acceleration is part of the cost function, so the optimizer is pushed away from trajectories that approach the limit. This is a **soft** constraint, not a hard one.
+- **Cone collisions:** both controllers track the centerline, which sits between the cones, and the low RMSD values show they stay near it. Neither controller reasons about the car's polygon geometry directly.
+- **Empirical evidence:** in the final runs of both controllers the net-acceleration plot stays under the 12 m/s² limit and the car completes the lap without hitting cones.
+- **Approximations:** the MPC uses a kinematic bicycle model, which ignores tire slip and is most accurate at low speeds. Its predictions can degrade at higher speeds, which is part of why the target velocity is kept conservative.
+
+## Planning / Setpoint Selection
+
+- Both controllers use the provided `centerline` function as the reference path.
+- **PID + Stanley:** the target velocity is set per-curve using the look-ahead: lower when a turn is detected ahead, higher on straights. The steering setpoint is derived from heading and cross-track error relative to the nearest centerline point.
+- **MPC:** the reference is the centerline points over the prediction horizon, with a constant target speed of 6.0 m/s.
+
+## Limitations and Future Work
+
+- **Make the MPC target velocity adaptive**, inversely related to the curvature/turn angle ahead, so it can close the lap-time gap with PID + Stanley.
+- **Add heading error to the MPC cost function** so the car needs fewer corrective adjustments.
+- **Find a faster optimizer** (e.g. a CasADi/IPOPT formulation) so larger horizons can be searched in real time and the optimizer can run more often.
+- **Hard constraints:** express the acceleration limit (and cone clearance) as hard constraints in the MPC rather than cost terms, to get a stronger safety claim.
+- Results above come from a single simulation run per controller; repeating over several runs/initial conditions would give a more rigorous comparison.
+
+---
+
+# Original Project Description
 
 ## Implementation
 
@@ -143,4 +263,3 @@ Here, "controller" just refers to your entire solution, not just the control por
 - Provide some claim of safety (with respect to the aforementioned acceleration and cone collision constraints) for your controller. Does not need to be a fully valid proof (ie, can use approximations like linearization or convexification), but any such approximations should be stated and well motivated. (really this criteria is just 'provide some justification for why your controller shouldn't violate any of the constraints')
 - Understand the math behind all implemented controllers enough to be able to provide first principles (or at least quantitative data-driven) reasoning for why you chose the one you did.
 - Provide reasoning for how setpoints are chosen for the controller (ie, provide motivation for how planning was done)
-
